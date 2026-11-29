@@ -1,25 +1,15 @@
+import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
+import { sendDbError } from "../utils/oracleError.js";
 
 export async function createReport(req, res, next) {
   let connection;
 
   try {
-    const {
-      checkin_id,
-      place_id,
-      crowd_level,
-      socket_available,
-      wifi_speed,
-      wifi_mbps
-    } = req.body;
+    const { place_id, crowd_level, socket_available, wifi_speed, wifi_mbps } = req.body;
+    const placeId = Number(place_id);
 
-    if (
-      !checkin_id ||
-      !place_id ||
-      !crowd_level ||
-      !socket_available ||
-      !wifi_speed
-    ) {
+    if (!Number.isInteger(placeId) || !crowd_level || !socket_available || !wifi_speed) {
       return res.status(400).json({
         success: false,
         message: "Semua informasi laporan wajib diisi."
@@ -27,10 +17,7 @@ export async function createReport(req, res, next) {
     }
 
     if (!["SEPI", "SEDANG", "RAMAI"].includes(crowd_level)) {
-      return res.status(400).json({
-        success: false,
-        message: "Tingkat keramaian tidak valid."
-      });
+      return res.status(400).json({ success: false, message: "Tingkat keramaian tidak valid." });
     }
 
     if (!["Y", "N"].includes(socket_available)) {
@@ -41,17 +28,15 @@ export async function createReport(req, res, next) {
     }
 
     if (!["LAMBAT", "SEDANG", "CEPAT"].includes(wifi_speed)) {
-      return res.status(400).json({
-        success: false,
-        message: "Kategori kecepatan WiFi tidak valid."
-      });
+      return res.status(400).json({ success: false, message: "Kategori kecepatan WiFi tidak valid." });
     }
 
-    if (
-      wifi_mbps !== undefined &&
-      wifi_mbps !== null &&
-      (!Number.isFinite(Number(wifi_mbps)) || Number(wifi_mbps) < 0)
-    ) {
+    const mbps =
+      wifi_mbps === undefined || wifi_mbps === null || wifi_mbps === ""
+        ? null
+        : Number(wifi_mbps);
+
+    if (mbps !== null && (!Number.isFinite(mbps) || mbps < 0)) {
       return res.status(400).json({
         success: false,
         message: "Kecepatan WiFi harus berupa angka positif."
@@ -60,137 +45,57 @@ export async function createReport(req, res, next) {
 
     connection = await getConnection();
 
-    const activeCheckin = await connection.execute(
-      `SELECT checkin_id
-       FROM CHECKINS
-       WHERE checkin_id = :checkin_id
-       AND user_id = :user_id
-       AND place_id = :place_id
-       AND checked_out_at IS NULL`,
-      {
-        checkin_id,
-        user_id: req.user.user_id,
-        place_id
-      }
-    );
-
-    if (activeCheckin.rows.length === 0) {
-      return res.status(403).json({
-        success: false,
-        message: "Kamu harus check-in aktif di tempat ini untuk melapor."
-      });
-    }
-
-    const setting = await connection.execute(
-      `SELECT setting_value
-       FROM SETTINGS
-       WHERE setting_key = 'REPORT_INTERVAL_MINUTES'`
-    );
-
-    const intervalMinutes = Number(
-      setting.rows[0]?.SETTING_VALUE || 5
-    );
-
-    const recentReport = await connection.execute(
-      `SELECT report_id
-       FROM CONDITION_REPORTS
-       WHERE user_id = :user_id
-       AND place_id = :place_id
-       AND created_at >= CURRENT_TIMESTAMP - NUMTODSINTERVAL(
-         :interval_minutes,
-         'MINUTE'
-       )
-       FETCH FIRST 1 ROW ONLY`,
-      {
-        user_id: req.user.user_id,
-        place_id,
-        interval_minutes: intervalMinutes
-      }
-    );
-
-    if (recentReport.rows.length > 0) {
-      return res.status(429).json({
-        success: false,
-        message: `Tunggu ${intervalMinutes} menit sebelum mengirim laporan berikutnya.`
-      });
-    }
-
+    // Aturan check-in aktif, interval laporan, dan pemberian poin dijaga procedure
     await connection.execute(
-      `INSERT INTO CONDITION_REPORTS (
-        checkin_id,
-        user_id,
-        place_id,
+      `BEGIN
+         sp_laporkan_kondisi(
+           :user_id, :place_id, :crowd_level,
+           :socket_available, :wifi_speed, :wifi_mbps
+         );
+       END;`,
+      {
+        user_id: req.user.user_id,
+        place_id: placeId,
         crowd_level,
         socket_available,
         wifi_speed,
-        wifi_mbps,
-        created_at
-      )
-      VALUES (
-        :checkin_id,
-        :user_id,
-        :place_id,
-        :crowd_level,
-        :socket_available,
-        :wifi_speed,
-        :wifi_mbps,
-        CURRENT_TIMESTAMP
-      )`,
-      {
-        checkin_id,
-        user_id: req.user.user_id,
-        place_id,
-        crowd_level,
-        socket_available,
-        wifi_speed,
-        wifi_mbps: wifi_mbps ?? null
-      }
-    );
-
-    await connection.execute(
-      `INSERT INTO AUDIT_LOG (
-        user_id,
-        action_type,
-        table_name,
-        record_id,
-        details,
-        created_at
-      )
-      VALUES (
-        :user_id,
-        'CREATE_REPORT',
-        'CONDITION_REPORTS',
-        NULL,
-        :details,
-        CURRENT_TIMESTAMP
-      )`,
-      {
-        user_id: req.user.user_id,
-        details: `Laporan kondisi tempat ID ${place_id}`
+        wifi_mbps: { val: mbps, type: oracledb.NUMBER }
       }
     );
 
     await connection.commit();
 
-    const countResult = await connection.execute(
-      `SELECT COUNT(DISTINCT user_id) AS reporter_count
-       FROM CONDITION_REPORTS
-       WHERE place_id = :place_id
-       AND created_at >= CURRENT_TIMESTAMP - INTERVAL '30' MINUTE`,
-      { place_id }
+    const point = await connection.execute(
+      `SELECT TO_NUMBER(setting_value) AS "points"
+       FROM SETTINGS
+       WHERE setting_key = 'POINT_REPORT'`
     );
 
-    const reporterCount = countResult.rows[0].REPORTER_COUNT;
+    const count = await connection.execute(
+      `SELECT COUNT(DISTINCT user_id) AS "reporter_count"
+       FROM CONDITION_REPORTS
+       WHERE place_id = :place_id
+       AND created_at >= SYSTIMESTAMP - NUMTODSINTERVAL(
+         (SELECT TO_NUMBER(setting_value) FROM SETTINGS
+          WHERE setting_key = 'REPORT_TTL_MINUTES'),
+         'MINUTE'
+       )`,
+      { place_id: placeId }
+    );
+
+    const pointsEarned = point.rows[0]?.points ?? 0;
+    const reporterCount = count.rows[0]?.reporter_count ?? 0;
 
     return res.status(201).json({
       success: true,
-      message: "Laporan berhasil dikirim.",
+      message: `Laporan berhasil dikirim. +${pointsEarned} poin!`,
+      points_earned: pointsEarned,
       reporter_count: reporterCount,
       condition_verified: reporterCount >= 2
     });
   } catch (error) {
     if (connection) await connection.rollback();
-    next(error);
+    sendDbError(error, res, next, "Kamu harus check-in aktif di tempat ini untuk melapor.");
   } finally {
     if (connection) await connection.close();
   }
@@ -204,42 +109,19 @@ export async function getConditions(req, res, next) {
 
     const result = await connection.execute(
       `SELECT
-        p.place_id AS "place_id",
-        p.place_name AS "place_name",
-        r.crowd_level AS "crowd_level",
-        r.socket_available AS "socket_available",
-        r.wifi_speed AS "wifi_speed",
-        r.wifi_mbps AS "wifi_mbps",
-        r.created_at AS "created_at",
-        (
-          SELECT COUNT(DISTINCT r2.user_id)
-          FROM CONDITION_REPORTS r2
-          WHERE r2.place_id = p.place_id
-          AND r2.created_at >= CURRENT_TIMESTAMP - INTERVAL '30' MINUTE
-        ) AS "report_count"
-       FROM PLACES p
-       JOIN CONDITION_REPORTS r
-         ON r.place_id = p.place_id
-       WHERE r.created_at >= CURRENT_TIMESTAMP - INTERVAL '30' MINUTE
-       AND r.created_at = (
-         SELECT MAX(r3.created_at)
-         FROM CONDITION_REPORTS r3
-         WHERE r3.place_id = p.place_id
-         AND r3.created_at >= CURRENT_TIMESTAMP - INTERVAL '30' MINUTE
-       )
-       AND (
-         SELECT COUNT(DISTINCT r4.user_id)
-         FROM CONDITION_REPORTS r4
-         WHERE r4.place_id = p.place_id
-         AND r4.created_at >= CURRENT_TIMESTAMP - INTERVAL '30' MINUTE
-       ) >= 2
-       ORDER BY r.created_at DESC`
+        k.place_id AS "place_id",
+        k.place_name AS "place_name",
+        k.address AS "address",
+        k.crowd_level AS "crowd_level",
+        k.socket_available AS "socket_available",
+        k.wifi_speed AS "wifi_speed",
+        k.average_wifi_mbps AS "wifi_mbps",
+        k.jumlah_pelapor AS "report_count"
+       FROM v_kondisi_terkini k
+       ORDER BY k.place_name`
     );
 
-    return res.json({
-      success: true,
-      conditions: result.rows
-    });
+    return res.json({ success: true, conditions: result.rows });
   } catch (error) {
     next(error);
   } finally {

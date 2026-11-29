@@ -1,4 +1,6 @@
+import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
+import { sendDbError } from "../utils/oracleError.js";
 
 export async function getCheckins(req, res, next) {
   let connection;
@@ -22,16 +24,11 @@ export async function getCheckins(req, res, next) {
       { user_id: req.user.user_id }
     );
 
-    return res.json({
-      success: true,
-      checkins: result.rows
-    });
+    return res.json({ success: true, checkins: result.rows });
   } catch (error) {
     next(error);
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    if (connection) await connection.close();
   }
 }
 
@@ -39,67 +36,32 @@ export async function createCheckin(req, res, next) {
   let connection;
 
   try {
-    const { place_id } = req.body;
+    const placeId = Number(req.body.place_id);
 
-    if (!place_id) {
-      return res.status(400).json({
-        success: false,
-        message: "ID tempat wajib diisi."
-      });
+    if (!Number.isInteger(placeId)) {
+      return res.status(400).json({ success: false, message: "ID tempat wajib diisi." });
     }
 
     connection = await getConnection();
 
-    const active = await connection.execute(
-      `SELECT checkin_id
-       FROM CHECKINS
-       WHERE user_id = :user_id
-       AND checked_out_at IS NULL`,
-      { user_id: req.user.user_id }
-    );
-
-    if (active.rows.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: "Kamu masih memiliki check-in aktif."
-      });
-    }
-
     const place = await connection.execute(
-      `SELECT place_id
-       FROM PLACES
-       WHERE place_id = :place_id`,
-      { place_id }
+      `SELECT place_id FROM PLACES WHERE place_id = :place_id`,
+      { place_id: placeId }
     );
 
     if (place.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Tempat tidak ditemukan."
-      });
+      return res.status(404).json({ success: false, message: "Tempat tidak ditemukan." });
     }
 
+    // Check-in ganda ditolak oleh unique index uq_active_checkin
     const result = await connection.execute(
-      `INSERT INTO CHECKINS (
-        user_id,
-        place_id,
-        checked_in_at,
-        checked_out_at
-      )
-      VALUES (
-        :user_id,
-        :place_id,
-        CURRENT_TIMESTAMP,
-        NULL
-      )
-      RETURNING checkin_id INTO :checkin_id`,
+      `INSERT INTO CHECKINS (user_id, place_id)
+       VALUES (:user_id, :place_id)
+       RETURNING checkin_id INTO :checkin_id`,
       {
         user_id: req.user.user_id,
-        place_id,
-        checkin_id: {
-          type: 2010,
-          dir: 3003
-        }
+        place_id: placeId,
+        checkin_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
       }
     );
 
@@ -112,7 +74,7 @@ export async function createCheckin(req, res, next) {
     });
   } catch (error) {
     if (connection) await connection.rollback();
-    next(error);
+    sendDbError(error, res, next);
   } finally {
     if (connection) await connection.close();
   }
@@ -122,36 +84,37 @@ export async function checkout(req, res, next) {
   let connection;
 
   try {
+    const checkinId = Number(req.params.id);
+
+    if (!Number.isInteger(checkinId)) {
+      return res.status(400).json({ success: false, message: "ID check-in tidak valid." });
+    }
+
     connection = await getConnection();
 
-    const result = await connection.execute(
-      `UPDATE CHECKINS
-       SET checked_out_at = CURRENT_TIMESTAMP
-       WHERE checkin_id = :checkin_id
-       AND user_id = :user_id
-       AND checked_out_at IS NULL`,
-      {
-        checkin_id: req.params.id,
-        user_id: req.user.user_id
-      }
+    // Durasi minimal dan pemberian poin dijaga procedure
+    await connection.execute(
+      `BEGIN sp_checkout(:user_id, :checkin_id); END;`,
+      { user_id: req.user.user_id, checkin_id: checkinId }
     );
-
-    if (result.rowsAffected === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Check-in aktif tidak ditemukan."
-      });
-    }
 
     await connection.commit();
 
+    const point = await connection.execute(
+      `SELECT TO_NUMBER(setting_value) AS "points"
+       FROM SETTINGS
+       WHERE setting_key = 'POINT_CHECKOUT'`
+    );
+    const pointsEarned = point.rows[0]?.points ?? 0;
+
     return res.json({
       success: true,
-      message: "Check-out berhasil."
+      message: `Check-out berhasil. +${pointsEarned} poin!`,
+      points_earned: pointsEarned
     });
   } catch (error) {
     if (connection) await connection.rollback();
-    next(error);
+    sendDbError(error, res, next, "Check-in tidak ditemukan.");
   } finally {
     if (connection) await connection.close();
   }
